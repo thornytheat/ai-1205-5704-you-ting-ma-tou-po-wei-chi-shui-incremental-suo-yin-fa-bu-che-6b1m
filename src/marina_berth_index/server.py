@@ -22,6 +22,9 @@ ROUTE_TABLE: list[dict[str, str]] = [
     {"method": "POST", "path": "/api/v1/marina/index/publish", "description": "Build incremental segment & atomic switch"},
     {"method": "POST", "path": "/api/v1/marina/tombstones/compile", "description": "Compile dredge closure tombstones"},
     {"method": "POST", "path": "/api/v1/marina/search", "description": "Search open berths with draft/shorepower/BM25"},
+    {"method": "POST", "path": "/api/v1/marina/search/open", "description": "Open a resumable search and freeze the ranked list into a receipt"},
+    {"method": "POST", "path": "/api/v1/marina/search/continue", "description": "Resume a search cursor, withdrawing newly closed berths"},
+    {"method": "POST", "path": "/api/v1/marina/search/replay", "description": "Replay the exact pre-withdrawal order from a search receipt"},
     {"method": "POST", "path": "/api/v1/marina/evaluate", "description": "Run offline NDCG/MRR retrieval evaluation"},
     {"method": "POST", "path": "/api/v1/marina/dredge/recall", "description": "Issue emergency dredge closure recall generation"},
     {"method": "POST", "path": "/api/v1/marina/rollback", "description": "Roll back active generation pointer via CAS"},
@@ -92,6 +95,14 @@ class MarinaRouter:
                 return HTTPStatus.OK, snap.to_dict()
             if verb == "POST" and path == "/api/v1/marina/search":
                 return HTTPStatus.OK, self.engine.search_berths(body)
+            if verb == "POST" and path == "/api/v1/marina/search/open":
+                return HTTPStatus.OK, self.engine.open_resumable_search(body)
+            if verb == "POST" and path == "/api/v1/marina/search/continue":
+                page = self.engine.continue_resumable_search(body)
+                status = HTTPStatus.CONFLICT if page["status_code"] == "SEARCH_CURSOR_STALE" else HTTPStatus.OK
+                return status, page
+            if verb == "POST" and path == "/api/v1/marina/search/replay":
+                return HTTPStatus.OK, self.engine.replay_search_receipt(body)
             if verb == "POST" and path == "/api/v1/marina/evaluate":
                 return HTTPStatus.OK, self.engine.evaluate_queries(
                     raw_queries=body.get("queries", []),

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any, Iterable
 
 from ..core.harbor_wal import ReasonCode
@@ -27,6 +28,24 @@ from .contracts import (
     EvalQueryResult,
     EvalSuiteReport,
 )
+
+
+@dataclass(frozen=True)
+class FullRankingResult:
+    """Complete deterministic ranking over every open candidate, not truncated to top_k."""
+
+    query: BerthSearchQuery
+    generation_id: int
+    config_hash: str
+    cache_status: str
+    status_code: str
+    segment_snapshot: SegmentSnapshot | None
+    tombstone_snapshot: TombstoneSnapshot | None
+    segment_digest: str
+    tombstone_digest: str
+    ranked_hits: tuple[BerthCandidateScore, ...]
+    tombstoned_berths: tuple[str, ...]
+    physical_candidate_ids: tuple[str, ...]
 
 
 class BerthQueryPlannerService:
@@ -57,6 +76,15 @@ class BerthQueryPlannerService:
             self._cached_tombstones = None
         self._policy = dict(policy)
         self._config_hash = config_hash
+
+    @property
+    def policy(self) -> dict[str, Any]:
+        """Current scoring policy margins used for physical admission checks."""
+        return dict(self._policy)
+
+    @property
+    def config_hash(self) -> str:
+        return self._config_hash
 
     def _resolve_active_snapshots(
         self,
@@ -89,17 +117,47 @@ class BerthQueryPlannerService:
         self._cached_tombstones = tomb_snap
         return gen_id, self._config_hash, seg_snap, tomb_snap, ReasonCode.CACHE_INVALIDATED_GEN_SWITCH
 
-    def search(self, query: BerthSearchQuery) -> BerthSearchResponse:
-        """Run multi-way candidate retrieval, tombstone filtering, and RRF/Z-score ranking."""
+    def _empty_ranking(
+        self,
+        query: BerthSearchQuery,
+        gen_id: int,
+        cfg_hash: str,
+        cache_status: str,
+        status_code: str,
+        seg_snap: SegmentSnapshot | None,
+        tomb_snap: TombstoneSnapshot | None,
+        physical_candidates: tuple[str, ...] = (),
+        closed_ids: tuple[str, ...] = (),
+    ) -> FullRankingResult:
+        seg_digest = seg_snap.segment_digest if seg_snap else "none"
+        tomb_digest = tomb_snap.tombstone_digest if tomb_snap else "none"
+        return FullRankingResult(
+            query=query,
+            generation_id=gen_id,
+            config_hash=cfg_hash,
+            cache_status=cache_status,
+            status_code=status_code,
+            segment_snapshot=seg_snap,
+            tombstone_snapshot=tomb_snap,
+            segment_digest=seg_digest,
+            tombstone_digest=tomb_digest,
+            ranked_hits=(),
+            tombstoned_berths=closed_ids,
+            physical_candidate_ids=physical_candidates,
+        )
+
+    def rank_full_candidates(self, query: BerthSearchQuery) -> FullRankingResult:
+        """Run retrieval, tombstone filtering, and RRF/Z-score fusion over all open candidates.
+
+        Unlike :meth:`search`, the returned ranking is never truncated to ``top_k``;
+        the resumable search-cursor subsystem freezes this full ordered list so a
+        dispatcher can page through every recommended berth in deterministic order.
+        """
         gen_id, cfg_hash, seg_snap, tomb_snap, cache_status = self._resolve_active_snapshots()
         if seg_snap is None or not seg_snap.docs:
-            return BerthSearchResponse(
-                query_id=query.query_id,
-                generation_id=gen_id,
-                config_hash=cfg_hash,
-                cache_status=cache_status,
-                status_code=ReasonCode.ALL_BERTHS_TOMBSTONED,
-                hits=(),
+            return self._empty_ranking(
+                query, gen_id, cfg_hash, cache_status,
+                ReasonCode.ALL_BERTHS_TOMBSTONED, seg_snap, tomb_snap,
             )
 
         keel_margin = float(self._policy.get("keel_clearance_margin_m", 0.35))
@@ -124,15 +182,10 @@ class BerthQueryPlannerService:
         closed_ids = tuple(bid for bid in physical_candidates if bid not in open_candidates)
 
         if not open_candidates:
-            return BerthSearchResponse(
-                query_id=query.query_id,
-                generation_id=gen_id,
-                config_hash=cfg_hash,
-                cache_status=cache_status,
-                status_code=ReasonCode.ALL_BERTHS_TOMBSTONED,
-                hits=(),
-                tombstoned_berths=closed_ids,
-                total_candidates_checked=len(physical_candidates),
+            return self._empty_ranking(
+                query, gen_id, cfg_hash, cache_status,
+                ReasonCode.ALL_BERTHS_TOMBSTONED, seg_snap, tomb_snap,
+                physical_candidates=tuple(physical_candidates), closed_ids=closed_ids,
             )
 
         bm25_cfg = self._policy.get("bm25", {})
@@ -180,9 +233,9 @@ class BerthQueryPlannerService:
         ranked_ids = sorted(
             open_candidates,
             key=lambda bid: (-fused[bid]["rrf_score"], -fused[bid]["zscore_fused"], bid),
-        )[: query.top_k]
+        )
 
-        hits = tuple(
+        ranked_hits = tuple(
             BerthCandidateScore(
                 berth_id=bid,
                 pier=seg_snap.docs[bid].pier,
@@ -201,15 +254,46 @@ class BerthQueryPlannerService:
             for idx, bid in enumerate(ranked_ids, start=1)
         )
 
-        return BerthSearchResponse(
-            query_id=query.query_id,
+        return FullRankingResult(
+            query=query,
             generation_id=gen_id,
             config_hash=cfg_hash,
             cache_status=cache_status,
             status_code=ReasonCode.OK,
-            hits=hits,
+            segment_snapshot=seg_snap,
+            tombstone_snapshot=tomb_snap,
+            segment_digest=seg_snap.segment_digest,
+            tombstone_digest=tomb_snap.tombstone_digest if tomb_snap else "none",
+            ranked_hits=ranked_hits,
             tombstoned_berths=closed_ids,
-            total_candidates_checked=len(physical_candidates),
+            physical_candidate_ids=tuple(physical_candidates),
+        )
+
+    def search(self, query: BerthSearchQuery) -> BerthSearchResponse:
+        """Run multi-way candidate retrieval, tombstone filtering, and RRF/Z-score ranking."""
+        ranking = self.rank_full_candidates(query)
+        if ranking.status_code != ReasonCode.OK:
+            return BerthSearchResponse(
+                query_id=query.query_id,
+                generation_id=ranking.generation_id,
+                config_hash=ranking.config_hash,
+                cache_status=ranking.cache_status,
+                status_code=ranking.status_code,
+                hits=(),
+                tombstoned_berths=ranking.tombstoned_berths,
+                total_candidates_checked=len(ranking.physical_candidate_ids),
+            )
+
+        hits = ranking.ranked_hits[: query.top_k]
+        return BerthSearchResponse(
+            query_id=query.query_id,
+            generation_id=ranking.generation_id,
+            config_hash=ranking.config_hash,
+            cache_status=ranking.cache_status,
+            status_code=ReasonCode.OK,
+            hits=hits,
+            tombstoned_berths=ranking.tombstoned_berths,
+            total_candidates_checked=len(ranking.physical_candidate_ids),
         )
 
     def evaluate_suite(

@@ -11,6 +11,7 @@
 - `berth_query_planner` (M5) -> `draft_inverted_seg`, `shorepower_tombstone`, `harbor_atomic_switch`, `core`
 - `dredge_recall_rollback` (M6) -> `draft_inverted_seg`, `shorepower_tombstone`, `harbor_atomic_switch`, `core`
 - `marina_gen_journal` (M7) -> `harbor_atomic_switch.contracts`, `dredge_recall_rollback.contracts`, `berth_query_planner.contracts`, `core`
+- `search_cursor` (M8) -> `berth_query_planner`, `draft_inverted_seg`, `shorepower_tombstone`, `harbor_atomic_switch`, `core`
 
 ## 2. 数据契约与物理量纲
 
@@ -46,3 +47,17 @@
 | `EMPTY_RELEVANT_SET` | 离线评测查询未标注相关泊位 | 指标置 `0.0` 并计入 `empty_relevant_count`，不抛出除零异常 |
 | `ALL_BERTHS_TOMBSTONED` | 候选泊位在查询时段全部封泊 | 返回空命中列表并附带被封泊泊位 ID |
 | `CACHE_INVALIDATED_GEN_SWITCH` | 活跃世代号或 `config_hash` 发生变化 | 丢弃旧倒排读取器缓存并重新加载新世代快照 |
+| `SEARCH_CURSOR_OPENED` | 续查首查冻结完整有序名单并签发检索回执 | 返回首页与签名游标，完整名单持久化到 `harbor_search_receipts` |
+| `SEARCH_CURSOR_CONTINUED` | 凭有效游标续查且后续仍有名单 | 按冻结顺序与 offset 翻页，撤下当下不可用泊位 |
+| `SEARCH_CURSOR_EXHAUSTED` | 续查已抵达冻结名单末尾 | `has_more=false`、`next_cursor=null` |
+| `SEARCH_CURSOR_STALE` | 原名单世代快照/摘要无法重建或策略 `config_hash` 漂移（HTTP 409） | 拒绝按新排位静默翻页，要求调度员重新首查 |
+| `SEARCH_CURSOR_INVALID` | 游标签名校验失败、回执缺失/被篡改或 offset 越界（HTTP 400） | 拒绝续查，不读取任何冻结名单 |
+| `SEARCH_RECEIPT_REPLAYED` | 按原回执复查 | 不重新打分，原样复现撤泊前实际推荐过的泊位与顺序 |
+
+## 6. 续查游标与检索回执协议（M8 `search_cursor`）
+
+1. **冻结名单而非冻结页**：首查在当时活跃世代上对全部开放候选执行确定性排序，将完整 `ranked_berth_ids` 与全量 `BerthCandidateScore` 命中、查询参数、围栏摘要写入 SQLite WAL 表 `harbor_search_receipts`，并计算防篡改 `digest`。翻页只切分该冻结名单，永不重新排序，因此新测深发布不会引起重出或漏失。
+2. **不透明签名游标**：游标 token 为 `base64url(json).hmac_sha256`，携带 `receipt_id`、围栏 `(generation_id, lock_version, config_hash, segment_digest, tombstone_digest)`、`query_fingerprint`、`offset`、`page_size` 与 HMAC 签名；篡改载荷或签名即返回 `SEARCH_CURSOR_INVALID`。
+3. **续查活体复核**：每次续查对冻结名单中本页途经的泊位，按**当前活跃**世代重新校验物理准入（吃水/总长/型宽/岸电）与半开窗口墓碑。新撤泊、封泊或测深收紧导致不可用的泊位记入 `withdrawn_berths` 并从本次可用名单撤下（即使此前已推荐）；未受影响泊位保持原顺序，offset 仍按冻结位次推进。
+4. **失效由系统判定**：仅当原世代段/墓碑快照仍可加载且摘要与回执一致、活跃 `config_hash` 未漂移时名单有效（`list_valid=true`），活跃世代号变化本身不使名单失效；任一重建条件破坏即返回 `SEARCH_CURSOR_STALE`。
+5. **回执复查**：`replay` 直接从持久化回执按 `page_index/page_size` 复现，不做任何当前世代过滤或重算，撤泊前推荐顺序与分值可完整复现。

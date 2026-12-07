@@ -31,6 +31,12 @@ class ReasonCode:
     ROLLBACK_TARGET_NOT_FOUND = "ROLLBACK_TARGET_NOT_FOUND"
     RECONCILE_VERIFIED = "RECONCILE_VERIFIED"
     RECONCILE_MISMATCH = "RECONCILE_MISMATCH"
+    SEARCH_CURSOR_OPENED = "SEARCH_CURSOR_OPENED"
+    SEARCH_CURSOR_CONTINUED = "SEARCH_CURSOR_CONTINUED"
+    SEARCH_CURSOR_EXHAUSTED = "SEARCH_CURSOR_EXHAUSTED"
+    SEARCH_CURSOR_STALE = "SEARCH_CURSOR_STALE"
+    SEARCH_CURSOR_INVALID = "SEARCH_CURSOR_INVALID"
+    SEARCH_RECEIPT_REPLAYED = "SEARCH_RECEIPT_REPLAYED"
 
 
 class MarinaIndexError(RuntimeError):
@@ -239,6 +245,28 @@ class HarborWalStore:
                         event_kind TEXT NOT NULL,
                         reason_code TEXT NOT NULL,
                         payload_json TEXT NOT NULL,
+                        digest TEXT NOT NULL,
+                        created_at REAL NOT NULL
+                    );
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS harbor_search_receipts (
+                        receipt_id TEXT PRIMARY KEY,
+                        query_id TEXT NOT NULL,
+                        generation_id INTEGER NOT NULL,
+                        lock_version INTEGER NOT NULL,
+                        config_hash TEXT NOT NULL,
+                        segment_digest TEXT NOT NULL,
+                        tombstone_digest TEXT NOT NULL,
+                        query_fingerprint TEXT NOT NULL,
+                        page_size INTEGER NOT NULL,
+                        total_candidates_checked INTEGER NOT NULL,
+                        tombstoned_at_open TEXT NOT NULL,
+                        ranked_berth_ids TEXT NOT NULL,
+                        ranked_hits TEXT NOT NULL,
+                        query_params TEXT NOT NULL,
                         digest TEXT NOT NULL,
                         created_at REAL NOT NULL
                     );

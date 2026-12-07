@@ -15,6 +15,7 @@
 | `泊位多路检索与离线评测` | 执行吃水贴合度 + 岸电覆盖率 + 设施 BM25 的 RRF/Z-Score 融合、稳定概率校准与 NDCG/MRR 评测 | `src/marina_berth_index/berth_query_planner/contracts.py` `src/marina_berth_index/berth_query_planner/bm25_berth_ranker.py` `src/marina_berth_index/berth_query_planner/service.py` | `tests/test_berth_query_planner.py` |
 | `疏浚撤泊与回滚协调器` | 发布紧急疏浚封泊世代并支持乐观锁回滚至已验证历史世代、签发回滚凭证 | `src/marina_berth_index/dredge_recall_rollback/contracts.py` `src/marina_berth_index/dredge_recall_rollback/rollback_coordinator.py` `src/marina_berth_index/dredge_recall_rollback/service.py` | `tests/test_dredge_recall_rollback.py` |
 | `世代审计流水与四方对账` | 写入链式防篡改发布/回滚/评测凭据并执行指针、快照、泊位守恒与链式完整性四方核验 | `src/marina_berth_index/marina_gen_journal/contracts.py` `src/marina_berth_index/marina_gen_journal/receipt_ledger.py` `src/marina_berth_index/marina_gen_journal/service.py` | `tests/test_marina_gen_journal.py` |
+| `续查游标与检索回执` | 冻结全量有序推荐名单、HMAC 签名游标续查、活体撤泊与世代围栏失效判定、按回执复现撤泊前顺序 | `src/marina_berth_index/search_cursor/contracts.py` `src/marina_berth_index/search_cursor/cursor_codec.py` `src/marina_berth_index/search_cursor/receipt_store.py` `src/marina_berth_index/search_cursor/service.py` | `tests/test_search_cursor.py` |
 
 ## 关键工程约束与不变量
 
@@ -28,3 +29,7 @@
 | INV-06 | 无相关泊位查询或全泊位被疏浚封泊：显式返回 `EMPTY_RELEVANT_SET` / `ALL_BERTHS_TOMBSTONED` 状态码与安全零分并单独计数 | `src/marina_berth_index/berth_query_planner/bm25_berth_ranker.py:219` | `tests/test_berth_query_planner.py::TestBerthQueryPlanner::test_empty_relevant_berth_ndcg_mrr_safe` |
 | INV-07 | 异构多路召回分值尺度差异百倍：采用 RRF 倒数秩融合叠加 Welford Z-Score 校准，保证单路正比例放缩不改变融合排序 | `src/marina_berth_index/berth_query_planner/bm25_berth_ranker.py:163` | `tests/test_berth_query_planner.py::TestBerthQueryPlanner::test_rrf_zscore_scale_invariant_fusion` |
 | INV-08 | 发布、回滚或超参变更后阅读器复用旧缓存：缓存键绑定 `(generation_id, config_hash, segment_digest)`，任一要素变更自动失效重建 | `src/marina_berth_index/draft_inverted_seg/inverted_segment.py:110` | `tests/test_draft_inverted_seg.py::TestDraftInvertedSeg::test_generation_config_cache_invalidation` |
+| INV-09 | 续查翻页途中遇测深发布：首查冻结全量有序名单，续查只按冻结 offset 切分不重排，杜绝重出/漏失；原世代快照不可重建时返回 `SEARCH_CURSOR_STALE` | `src/marina_berth_index/search_cursor/service.py:83` | `tests/test_search_cursor.py::TestConcurrentSoundingFencing::test_new_sounding_generation_keeps_original_list_valid_and_order_stable` |
+| INV-10 | 翻页途中遇撤泊/封泊：续查按当前活跃世代逐位活体复核，受影响泊位进入 `withdrawn_berths` 并从本次可用名单撤下，未受影响泊位顺序与 offset 不变 | `src/marina_berth_index/search_cursor/service.py:390` | `tests/test_search_cursor.py::TestMidFlightWithdrawal` |
+| INV-11 | 游标与回执防篡改：游标 token 与回执均带摘要/HMAC 签名，伪造、截断、跨库 token 或被篡改回执一律 `SEARCH_CURSOR_INVALID` | `src/marina_berth_index/search_cursor/cursor_codec.py:40` | `tests/test_search_cursor.py::TestCursorTokenSecurity` `tests/test_search_cursor.py::TestReceiptIntegrityAndReplay::test_tampered_receipt_row_fails_digest_verification` |
+| INV-12 | 按原回执复查：从持久化命中原样复现撤泊前实际推荐泊位、顺序、位次与分值，不重新打分、不做当前世代过滤 | `src/marina_berth_index/search_cursor/service.py:222` | `tests/test_search_cursor.py::TestReceiptIntegrityAndReplay::test_replay_does_not_recompute_scores_and_survives_generation_change` |

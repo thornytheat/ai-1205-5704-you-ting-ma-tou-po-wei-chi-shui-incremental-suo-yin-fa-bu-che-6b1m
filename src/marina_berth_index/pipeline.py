@@ -14,6 +14,7 @@ from .draft_inverted_seg import DraftInvertedSegService
 from .dredge_recall_rollback import DredgeRecallRequest, DredgeRecallRollbackService
 from .harbor_atomic_switch import HarborAtomicSwitchService
 from .marina_gen_journal import MarinaGenJournalService
+from .search_cursor import SearchCursorService
 from .shorepower_tombstone import ShorepowerTombstoneService
 
 
@@ -63,6 +64,13 @@ class MarinaIndexEngine:
             segment_service=self.segment_service,
             tombstone_service=self.tombstone_service,
             switch_service=self.switch_service,
+        )
+        self.search_cursor_service = SearchCursorService(
+            planner_service=self.planner_service,
+            segment_service=self.segment_service,
+            tombstone_service=self.tombstone_service,
+            switch_service=self.switch_service,
+            store=self.store,
         )
         self.journal_service = MarinaGenJournalService(
             store=self.store,
@@ -132,6 +140,34 @@ class MarinaIndexEngine:
     def search_berths(self, raw_query: dict[str, Any]) -> dict[str, Any]:
         query = BerthSearchQuery.from_dict(raw_query)
         return self.planner_service.search(query).to_dict()
+
+    def open_resumable_search(self, raw_query: dict[str, Any]) -> dict[str, Any]:
+        """Freeze the full ranked available list into a receipt and return page one + cursor."""
+        query = BerthSearchQuery.from_dict(raw_query)
+        page_size = raw_query.get("page_size")
+        page = self.search_cursor_service.open_search(
+            query,
+            page_size=int(page_size) if page_size is not None else None,
+        )
+        return page.to_dict()
+
+    def continue_resumable_search(self, raw_body: dict[str, Any]) -> dict[str, Any]:
+        """Resume a frozen recommendation list, withdrawing berths closed after open time."""
+        cursor_token = str(raw_body.get("cursor", "")).strip()
+        page = self.search_cursor_service.continue_search(cursor_token)
+        return page.to_dict()
+
+    def replay_search_receipt(self, raw_body: dict[str, Any]) -> dict[str, Any]:
+        """Reproduce the exact pre-withdrawal recommendation order from a stored receipt."""
+        receipt_id = str(raw_body["receipt_id"]).strip()
+        page_index = int(raw_body.get("page_index", 0))
+        page_size = raw_body.get("page_size")
+        page = self.search_cursor_service.replay_receipt(
+            receipt_id=receipt_id,
+            page_index=page_index,
+            page_size=int(page_size) if page_size is not None else None,
+        )
+        return page.to_dict()
 
     def evaluate_queries(self, raw_queries: Iterable[dict[str, Any]], k: int = 5) -> dict[str, Any]:
         report = self.planner_service.evaluate_suite(raw_queries, k=k)

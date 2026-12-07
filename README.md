@@ -14,6 +14,7 @@
 - `src/marina_berth_index/berth_query_planner/`：吃水贴合度、岸电覆盖率与 BM25 设施文本的 RRF/Z-Score 融合排序、稳定 LogSumExp 校准与 NDCG/MRR 评测。
 - `src/marina_berth_index/dredge_recall_rollback/`：紧急疏浚封泊世代发布与原子撤泊回滚凭证生成。
 - `src/marina_berth_index/marina_gen_journal/`：链式世代审计流水账本与四方一致核验。
+- `src/marina_berth_index/search_cursor/`：续查游标与检索回执——冻结全量有序推荐名单、HMAC 签名游标续查、活体撤泊、世代围栏失效判定与撤泊前顺序复现。
 
 ## 快速运行
 

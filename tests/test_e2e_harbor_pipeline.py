@@ -115,6 +115,87 @@ class TestE2EHarborPipeline(unittest.TestCase):
             self.assertEqual(st_rec, 200)
             self.assertTrue(rec_doc["verified"])
 
+    def test_http_router_resumable_search_open_continue_replay(self) -> None:
+        sample_dir = Path(__file__).resolve().parents[1] / "sample_data"
+        deltas_doc = json.loads((sample_dir / "harbor_berth_deltas.json").read_text(encoding="utf-8"))
+        dredge_doc = json.loads((sample_dir / "dredge_closure_notices.json").read_text(encoding="utf-8"))
+        queries_doc = json.loads((sample_dir / "vessel_queries_eval.json").read_text(encoding="utf-8"))
+        query = dict(queries_doc["queries"][0])
+        query["page_size"] = 1
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = create_app(state_dir=tmp)
+            app.dispatch(
+                "POST",
+                "/api/v1/marina/index/publish",
+                {"deltas": deltas_doc["deltas"], "notices": dredge_doc["notices"]},
+            )
+
+            st_open, opened = app.dispatch("POST", "/api/v1/marina/search/open", query)
+            self.assertEqual(st_open, 200)
+            self.assertEqual(opened["status_code"], ReasonCode.SEARCH_CURSOR_OPENED)
+            self.assertTrue(opened["next_cursor"])
+            self.assertGreaterEqual(opened["total_ranked"], 2)
+
+            # Mid-flight emergency recall withdraws the affected berth on continuation.
+            st_recall, recall_doc = app.dispatch(
+                "POST",
+                "/api/v1/marina/dredge/recall",
+                dredge_doc["emergency_dredge_batch"],
+            )
+            self.assertEqual(st_recall, 200)
+            self.assertTrue(recall_doc["committed"])
+
+            st_cont, continued = app.dispatch(
+                "POST",
+                "/api/v1/marina/search/continue",
+                {"cursor": opened["next_cursor"]},
+            )
+            self.assertEqual(st_cont, 200)
+            self.assertEqual(continued["ranking_generation_id"], opened["generation_id"])
+            self.assertEqual(continued["active_generation_id"], recall_doc["to_generation_id"])
+
+            # Walk the entire cursor chain; the live usable list must never repeat a
+            # berth and must exclude every recalled berth that was open at first search.
+            live_ids = [hit["berth_id"] for hit in opened["hits"]]
+            live_ids.extend(hit["berth_id"] for hit in continued["hits"])
+            next_cursor = continued["next_cursor"]
+            while next_cursor:
+                st_more, more = app.dispatch(
+                    "POST", "/api/v1/marina/search/continue", {"cursor": next_cursor}
+                )
+                self.assertEqual(st_more, 200)
+                live_ids.extend(hit["berth_id"] for hit in more["hits"])
+                next_cursor = more["next_cursor"]
+            self.assertEqual(len(live_ids), len(set(live_ids)), "cursor walk must not duplicate berths")
+            for withdrawn in recall_doc["affected_berths"]:
+                self.assertNotIn(withdrawn, live_ids)
+
+            # Replay still reproduces every originally recommended berth in order.
+            st_rep, replay = app.dispatch(
+                "POST",
+                "/api/v1/marina/search/replay",
+                {"receipt_id": opened["receipt_id"], "page_index": 0, "page_size": 50},
+            )
+            self.assertEqual(st_rep, 200)
+            self.assertEqual(replay["status_code"], ReasonCode.SEARCH_RECEIPT_REPLAYED)
+            replay_ids = [hit["berth_id"] for hit in replay["hits"]]
+            # Replay freezes the full open-time list and keeps deterministic ranks.
+            self.assertEqual(len(replay_ids), replay["total_ranked"])
+            self.assertEqual([hit["rank"] for hit in replay["hits"]], list(range(1, len(replay_ids) + 1)))
+            self.assertGreaterEqual(len(replay_ids), len(live_ids))
+            # The recalled berth that was open at first-search time stays in the replay,
+            # even though continuation removed it from the live usable list.
+            self.assertIn("A-02", replay_ids)
+            self.assertNotIn("A-02", live_ids)
+
+            # Forged token is rejected with HTTP 400.
+            st_bad, bad = app.dispatch(
+                "POST", "/api/v1/marina/search/continue", {"cursor": "malformed"}
+            )
+            self.assertEqual(st_bad, 400)
+            self.assertEqual(bad["error"], ReasonCode.SEARCH_CURSOR_INVALID)
+
     def test_http_router_conflict_and_error_codes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             app = create_app(state_dir=tmp)
